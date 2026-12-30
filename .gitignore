@@ -1,0 +1,16 @@
+# Android / Gradle
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+*.iml
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+windows-receiver/config.json
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""
+ENT Key Reader — PC Receiver & Control Center (Wi-Fi / USB-ADB / Bluetooth SPP).
+All formatting, byte-order, suffix, clipboard, auto-typing, and logging live here.
+Zero external dependencies: Python 3 stdlib only (tkinter + http.server + socket + Win32 SendInput).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import queue
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+
+from formatter import BYTE_ORDERS, FORMATS, SUFFIXES, format_uid, normalize_uid_hex
+
+CONFIG_PATH = Path(__file__).with_name("config.json")
+SPP_UUID = "00001101-0000-1000-8000-00805F9B34FB"
+
+DEFAULT_CONFIG = {
+    "port": 8765,
+    "format": "DEC",
+    "byte_order": "BIG_ENDIAN",
+    "suffix": "enter",
+    "auto_type": True,
+    "copy_clipboard": False,
+    "enable_bt": True,
+    "enable_adb": True,
+    "debounce_ms": 1200,
+    "token": "",
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Win32 SendInput (layout-independent Unicode typing)
+# ---------------------------------------------------------------------------
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
+
+
+def _send_input_events(events: list[INPUT]) -> None:
+    if not events or sys.platform != "win32":
+        return
+    arr = (INPUT * len(events))(*events)
+    sent = ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        err = ctypes.GetLastError()
+        raise OSError(f"SendInput sent {sent}/{len(events)} events (WinError {err})")
+
+
+def type_text_windows(text: str, suffix: str) -> None:
+    events: list[INPUT] = []
+    for ch in text:
+        code = ord(ch)
+        events.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                union=INPUT_UNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)),
+            )
+        )
+        events.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                union=INPUT_UNION(
+                    ki=KEYBDINPUT(
+                        wVk=0,
+                        wScan=code,
+                        dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    )
+                ),
+            )
+        )
+    if suffix in ("enter", "tab"):
+        vk = VK_RETURN if suffix == "enter" else VK_TAB
+        events.append(
+            INPUT(type=INPUT_KEYBOARD, union=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)))
+        )
+        events.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                union=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)),
+            )
+        )
+    _send_input_events(events)
+
+
+# ---------------------------------------------------------------------------
+# Helpers: LAN IP discovery & ADB reverse
+# ---------------------------------------------------------------------------
+
+def get_lan_ips() -> list[str]:
+    ips: set[str] = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+def setup_adb_reverse(port: int) -> tuple[bool, str]:
+    adb = shutil.which("adb")
+    if not adb:
+        return False, "adb не найден в PATH"
+    try:
+        res = subprocess.run(
+            [adb, "reverse", f"tcp:{port}", f"tcp:{port}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            return True, f"активен (tcp:{port})"
+        err = (res.stderr or res.stdout).strip()
+        return False, err or "устройство не подключено"
+    except Exception as exc:
+        return False, f"ошибка adb: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Core Receiver Service (HTTP + Bluetooth SPP + ADB watcher)
+# ---------------------------------------------------------------------------
+
+class CardReceiverCore:
+    def __init__(self, cfg: dict, on_scan, on_status, dry_run: bool = False) -> None:
+        self.cfg = cfg
+        self.on_scan = on_scan
+        self.on_status = on_status
+        self.dry_run = dry_run
+
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._last_uid = ""
+        self._last_ts = 0.0
+        self._httpd: ThreadingHTTPServer | None = None
+        self._bt_sock: socket.socket | None = None
+
+    def process_raw_uid(self, raw_hex: str, source: str, techs: list[str] | None = None) -> dict:
+        uid = normalize_uid_hex(raw_hex)
+        if not uid:
+            return {"ok": False, "error": "empty uid_hex"}
+
+        now = time.monotonic()
+        debounce_s = max(0, int(self.cfg.get("debounce_ms", 1200))) / 1000.0
+        with self._lock:
+            if uid == self._last_uid and (now - self._last_ts) < debounce_s:
+                return {"ok": True, "deduplicated": True, "uid_hex": uid}
+            self._last_uid = uid
+            self._last_ts = now
+
+        fmt = str(self.cfg.get("format", "DEC"))
+        byte_order = str(self.cfg.get("byte_order", "BIG_ENDIAN"))
+        suffix = str(self.cfg.get("suffix", "enter"))
+        formatted = format_uid(uid, fmt, byte_order)
+
+        typed = False
+        error = ""
+        if self.cfg.get("auto_type", True) and not self.dry_run:
+            try:
+                type_text_windows(formatted, suffix)
+                typed = True
+            except Exception as exc:
+                error = str(exc)
+
+        event = {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "source": source.upper(),
+            "uid_hex": uid,
+            "formatted": formatted,
+            "format": fmt,
+            "byte_order": byte_order,
+            "suffix": suffix,
+            "techs": techs or [],
+            "typed": typed,
+            "error": error,
+        }
+        self.on_scan(event)
+        return {"ok": not error, "uid_hex": uid, "formatted": formatted, "typed": typed, "error": error}
+
+    def start(self) -> None:
+        port = int(self.cfg.get("port", 8765))
+        self._start_http(port)
+        if self.cfg.get("enable_adb", True):
+            threading.Thread(target=self._adb_loop, args=(port,), daemon=True).start()
+        if self.cfg.get("enable_bt", True):
+            threading.Thread(target=self._bt_loop, daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+        if self._bt_sock is not None:
+            try:
+                self._bt_sock.close()
+            except Exception:
+                pass
+
+    def _start_http(self, port: int) -> None:
+        core = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def _send_json(self, code: int, payload: dict) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _authorized(self) -> bool:
+                token = str(core.cfg.get("token", "")).strip()
+                if not token:
+                    return True
+                return self.headers.get("X-ENT-Token", "").strip() == token
+
+            def do_GET(self) -> None:
+                if self.path == "/ping":
+                    if not self._authorized():
+                        self._send_json(401, {"ok": False, "error": "invalid token"})
+                        return
+                    self._send_json(200, {"ok": True, "service": "ent-key-reader", "mode": "thin-phone"})
+                    return
+                self._send_json(404, {"ok": False, "error": "not found"})
+
+            def do_POST(self) -> None:
+                if self.path not in ("/raw", "/key"):
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                if not self._authorized():
+                    self._send_json(401, {"ok": False, "error": "invalid token"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid JSON"})
+                    return
+
+                uid_hex = str(data.get("uid_hex") or data.get("formatted") or "").strip()
+                source = str(data.get("source", "wifi")).strip()
+                techs = data.get("techs") if isinstance(data.get("techs"), list) else []
+                res = core.process_raw_uid(uid_hex, source, [str(t) for t in techs])
+                self._send_json(200 if res.get("ok") else 400, res)
+
+        self._httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        self.on_status("http", f"слушает 0.0.0.0:{port}")
+
+    def _adb_loop(self, port: int) -> None:
+        last = ""
+        while not self._stop.is_set():
+            ok, msg = setup_adb_reverse(port)
+            if msg != last:
+                self.on_status("usb", msg)
+                last = msg
+            self._stop.wait(10.0 if ok else 5.0)
+
+    def _bt_loop(self) -> None:
+        if not hasattr(socket, "AF_BLUETOOTH") or not hasattr(socket, "BTPROTO_RFCOMM"):
+            self.on_status("bt", "не поддерживается в этой сборке Python")
+            return
+        try:
+            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            sock.bind((socket.BDADDR_ANY, 0))
+            sock.listen(1)
+            self._bt_sock = sock
+            addr, channel = sock.getsockname()
+            self.on_status("bt", f"слушает RFCOMM канал {channel} ({addr})")
+        except OSError as exc:
+            self.on_status("bt", f"BT-адаптер недоступен: {exc}")
+            return
+
+        while not self._stop.is_set():
+            try:
+                client, caddr = sock.accept()
+            except OSError:
+                break
+            self.on_status("bt", f"подключён телефон {caddr}")
+            threading.Thread(target=self._handle_bt_client, args=(client,), daemon=True).start()
+
+    def _handle_bt_client(self, client: socket.socket) -> None:
+        buf = b""
+        try:
+            while not self._stop.is_set():
+                chunk = client.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    text = line.decode("utf-8", errors="ignore").strip()
+                    if not text:
+                        continue
+                    try:
+                        data = json.loads(text)
+                        uid_hex = str(data.get("uid_hex", "")).strip()
+                        techs = data.get("techs") if isinstance(data.get("techs"), list) else []
+                        self.process_raw_uid(uid_hex, "bluetooth", [str(t) for t in techs])
+                    except json.JSONDecodeError:
+                        # Also accept plain raw hex string lines
+                        self.process_raw_uid(text, "bluetooth", [])
+        except OSError:
+            pass
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            if not self._stop.is_set():
+                self.on_status("bt", "ожидание подключения телефона")
+
+
+# ---------------------------------------------------------------------------
+# Tkinter Desktop GUI
+# ---------------------------------------------------------------------------
+
+class EntReceiverApp:
+    def __init__(self, root: tk.Tk, cfg: dict, dry_run: bool = False) -> None:
+        self.root = root
+        self.cfg = cfg
+        self.events_q: queue.Queue = queue.Queue()
+        self.last_raw_uid = ""
+
+        self.root.title("ENT Key Reader — ПК-приёмник и настройки")
+        self.root.geometry("760x580")
+        self.root.minsize(680, 500)
+
+        self.core = CardReceiverCore(
+            cfg=self.cfg,
+            on_scan=lambda ev: self.events_q.put(("scan", ev)),
+            on_status=lambda kind, msg: self.events_q.put(("status", (kind, msg))),
+            dry_run=dry_run,
+        )
+
+        self._build_ui()
+        self.core.start()
+        self.root.after(80, self._poll_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self) -> None:
+        pad = {"padx": 10, "pady": 6}
+
+        # Status bar frame
+        st_frame = ttk.LabelFrame(self.root, text="Статус подключений (телефон работает как тонкий NFC-мост)")
+        st_frame.pack(fill="x", **pad)
+
+        ips = ", ".join(get_lan_ips()) or "не определён"
+        ttk.Label(st_frame, text=f"IP ПК для Wi-Fi: {ips}  |  Порт: {self.cfg['port']}").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=2
+        )
+        self.lbl_http = ttk.Label(st_frame, text="Wi-Fi / HTTP: запуск...")
+        self.lbl_http.grid(row=1, column=0, sticky="w", padx=8, pady=2)
+        self.lbl_usb = ttk.Label(st_frame, text="USB (ADB): ожидание...")
+        self.lbl_usb.grid(row=1, column=1, sticky="w", padx=8, pady=2)
+        self.lbl_bt = ttk.Label(st_frame, text="Bluetooth SPP: запуск...")
+        self.lbl_bt.grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+
+        # Last card preview
+        prev_frame = ttk.LabelFrame(self.root, text="Последняя считанная карта")
+        prev_frame.pack(fill="x", **pad)
+
+        self.lbl_formatted = ttk.Label(prev_frame, text="—", font=("Consolas", 22, "bold"), foreground="#1565C0")
+        self.lbl_formatted.pack(anchor="w", padx=10, pady=(6, 0))
+        self.lbl_raw = ttk.Label(prev_frame, text="RAW UID: —  |  Источник: —", font=("Consolas", 10))
+        self.lbl_raw.pack(anchor="w", padx=10, pady=(0, 6))
+
+        # Formatting settings (ALL on PC)
+        cfg_frame = ttk.LabelFrame(self.root, text="Настройки обработки для «ЭНТ Контроль доступа»")
+        cfg_frame.pack(fill="x", **pad)
+
+        self.var_format = tk.StringVar(value=self.cfg["format"])
+        self.var_order = tk.StringVar(value=self.cfg["byte_order"])
+        self.var_suffix = tk.StringVar(value=self.cfg["suffix"])
+        self.var_auto_type = tk.BooleanVar(value=bool(self.cfg["auto_type"]))
+        self.var_clipboard = tk.BooleanVar(value=bool(self.cfg["copy_clipboard"]))
+
+        ttk.Label(cfg_frame, text="Формат:").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        self.cb_format = ttk.Combobox(cfg_frame, values=[k for k, _ in FORMATS], state="readonly", width=18)
+        self.cb_format.set(self.cfg["format"])
+        self.cb_format.grid(row=0, column=1, sticky="w", padx=4, pady=4)
+        self.cb_format.bind("<<ComboboxSelected>>", self._on_settings_change)
+
+        ttk.Label(cfg_frame, text="Порядок байт:").grid(row=0, column=2, sticky="w", padx=12, pady=4)
+        self.cb_order = ttk.Combobox(cfg_frame, values=[k for k, _ in BYTE_ORDERS], state="readonly", width=16)
+        self.cb_order.set(self.cfg["byte_order"])
+        self.cb_order.grid(row=0, column=3, sticky="w", padx=4, pady=4)
+        self.cb_order.bind("<<ComboboxSelected>>", self._on_settings_change)
+
+        ttk.Label(cfg_frame, text="Суффикс:").grid(row=0, column=4, sticky="w", padx=12, pady=4)
+        self.cb_suffix = ttk.Combobox(cfg_frame, values=[k for k, _ in SUFFIXES], state="readonly", width=10)
+        self.cb_suffix.set(self.cfg["suffix"])
+        self.cb_suffix.grid(row=0, column=5, sticky="w", padx=4, pady=4)
+        self.cb_suffix.bind("<<ComboboxSelected>>", self._on_settings_change)
+
+        chk_row = ttk.Frame(cfg_frame)
+        chk_row.grid(row=1, column=0, columnspan=6, sticky="w", padx=8, pady=4)
+        ttk.Checkbutton(
+            chk_row, text="Автоматически вводить в активное окно", variable=self.var_auto_type, command=self._on_settings_change
+        ).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(
+            chk_row, text="Копировать в буфер обмена", variable=self.var_clipboard, command=self._on_settings_change
+        ).pack(side="left")
+
+        btn_row = ttk.Frame(cfg_frame)
+        btn_row.grid(row=2, column=0, columnspan=6, sticky="w", padx=8, pady=(2, 8))
+        ttk.Button(btn_row, text="Тестовый скан (1A2B3C4D)", command=self._send_test).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Копировать последний", command=self._copy_last).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Очистить журнал", command=self._clear_log).pack(side="left")
+
+        # Scan log table
+        log_frame = ttk.LabelFrame(self.root, text="Журнал сканирований")
+        log_frame.pack(fill="both", expand=True, **pad)
+
+        cols = ("time", "source", "raw", "formatted", "status")
+        self.tree = ttk.Treeview(log_frame, columns=cols, show="headings", height=10)
+        self.tree.heading("time", text="Время")
+        self.tree.heading("source", text="Канал")
+        self.tree.heading("raw", text="RAW UID")
+        self.tree.heading("formatted", text="Результат для ЭНТ")
+        self.tree.heading("status", text="Статус")
+        self.tree.column("time", width=80, anchor="center")
+        self.tree.column("source", width=90, anchor="center")
+        self.tree.column("raw", width=160, anchor="w")
+        self.tree.column("formatted", width=200, anchor="w")
+        self.tree.column("status", width=140, anchor="w")
+        self.tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _on_settings_change(self, _event=None) -> None:
+        self.cfg["format"] = self.cb_format.get()
+        self.cfg["byte_order"] = self.cb_order.get()
+        self.cfg["suffix"] = self.cb_suffix.get()
+        self.cfg["auto_type"] = self.var_auto_type.get()
+        self.cfg["copy_clipboard"] = self.var_clipboard.get()
+        save_config(self.cfg)
+
+        if self.last_raw_uid:
+            formatted = format_uid(self.last_raw_uid, self.cfg["format"], self.cfg["byte_order"])
+            self.lbl_formatted.config(text=formatted)
+
+    def _send_test(self) -> None:
+        self.core.process_raw_uid("1A2B3C4D", "test", ["Test"])
+
+    def _copy_last(self) -> None:
+        val = self.lbl_formatted.cget("text")
+        if val and val != "—":
+            self.root.clipboard_clear()
+            self.root.clipboard_append(val)
+
+    def _clear_log(self) -> None:
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.events_q.get_nowait()
+                if kind == "status":
+                    src, msg = payload
+                    if src == "http":
+                        self.lbl_http.config(text=f"Wi-Fi / HTTP: {msg}")
+                    elif src == "usb":
+                        self.lbl_usb.config(text=f"USB (ADB): {msg}")
+                    elif src == "bt":
+                        self.lbl_bt.config(text=f"Bluetooth SPP: {msg}")
+                elif kind == "scan":
+                    self._handle_scan_event(payload)
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll_queue)
+
+    def _handle_scan_event(self, ev: dict) -> None:
+        self.last_raw_uid = ev["uid_hex"]
+        self.lbl_formatted.config(text=ev["formatted"])
+        techs = ", ".join(ev["techs"]) if ev["techs"] else "—"
+        self.lbl_raw.config(text=f"RAW UID: {ev['uid_hex']}  |  Источник: {ev['source']}  |  Технология: {techs}")
+
+        if self.cfg.get("copy_clipboard", False):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(ev["formatted"])
+
+        status = f"Ошибка: {ev['error']}" if ev["error"] else ("Введено" if ev["typed"] else "Только показ")
+        self.tree.insert("", 0, values=(ev["time"], ev["source"], ev["uid_hex"], ev["formatted"], status))
+        children = self.tree.get_children()
+        if len(children) > 50:
+            self.tree.delete(children[-1])
+
+    def _on_close(self) -> None:
+        save_config(self.cfg)
+        self.core.stop()
+        self.root.destroy()
+
+
+def run_headless(cfg: dict, dry_run: bool) -> int:
+    def on_scan(ev: dict) -> None:
+        print(
+            f"[{ev['time']}] {ev['source']:<9} | raw={ev['uid_hex']} -> "
+            f"{ev['formatted']} (fmt={ev['format']}, order={ev['byte_order']}, typed={ev['typed']})",
+            flush=True,
+        )
+
+    def on_status(kind: str, msg: str) -> None:
+        print(f"[{kind.upper()}] {msg}", flush=True)
+
+    core = CardReceiverCore(cfg=cfg, on_scan=on_scan, on_status=on_status, dry_run=dry_run)
+    core.start()
+    print(f"ENT Key Reader (headless) | порт {cfg['port']} | IP: {', '.join(get_lan_ips())}", flush=True)
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        core.stop()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="ENT Key Reader — PC Receiver")
+    parser.add_argument("--port", type=int, default=None, help="HTTP port (default from config.json or 8765)")
+    parser.add_argument("--headless", action="store_true", help="Run without GUI")
+    parser.add_argument("--no-type", action="store_true", help="Dry-run: do not type into active window")
+    parser.add_argument("--no-adb", action="store_true", help="Disable automatic adb reverse")
+    parser.add_argument("--no-bt", action="store_true", help="Disable Bluetooth SPP server")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    if args.port is not None:
+        cfg["port"] = args.port
+    if args.no_adb:
+        cfg["enable_adb"] = False
+    if args.no_bt:
+        cfg["enable_bt"] = False
+
+    if args.headless:
+        return run_headless(cfg, dry_run=args.no_type)
+
+    root = tk.Tk()
+    EntReceiverApp(root, cfg, dry_run=args.no_type)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

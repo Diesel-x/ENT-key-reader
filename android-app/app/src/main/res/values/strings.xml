@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">ENT Key Reader</string>
+    <string name="subtitle">NFC считыватель для ЭНТ Контроль доступа</string>
+    <string name="tap_card_hint">Поднесите карту (13.56 МГц / Mifare) к задней панели телефона</string>
+    <string name="send_test">Отправить тест</string>
+    <string name="ping_pc">Проверить связь</string>
+    <string name="bt_connect">Подключить Bluetooth</string>
+</resources>
