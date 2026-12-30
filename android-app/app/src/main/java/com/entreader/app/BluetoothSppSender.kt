@@ -57,7 +57,6 @@ class BluetoothSppSender(context: Context) {
             return existing
         }
         close()
-        adapter?.cancelDiscovery()
         val s = device.createRfcommSocketToServiceRecord(SPP_UUID)
         s.connect()
         socket = s
