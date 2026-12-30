@@ -257,6 +257,119 @@ def setup_adb_reverse(port: int) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------
+# Win32 Bluetooth SDP registration (Serial Port Profile 0x1101)
+# ---------------------------------------------------------------------------
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _SOCKADDR_BTH(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("addressFamily", ctypes.c_ushort),
+        ("btAddr", ctypes.c_uint64),
+        ("serviceClassId", _GUID),
+        ("port", ctypes.c_uint32),
+    ]
+
+
+class _SOCKET_ADDRESS(ctypes.Structure):
+    _fields_ = [
+        ("lpSockaddr", ctypes.c_void_p),
+        ("iSockaddrLength", ctypes.c_int),
+    ]
+
+
+class _CSADDR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("LocalAddr", _SOCKET_ADDRESS),
+        ("RemoteAddr", _SOCKET_ADDRESS),
+        ("iSocketType", ctypes.c_int),
+        ("iProtocol", ctypes.c_int),
+    ]
+
+
+class _WSAQUERYSETW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("lpszServiceInstanceName", wintypes.LPWSTR),
+        ("lpServiceClassId", ctypes.POINTER(_GUID)),
+        ("lpVersion", ctypes.c_void_p),
+        ("lpszComment", wintypes.LPWSTR),
+        ("dwNameSpace", wintypes.DWORD),
+        ("lpNSProviderId", ctypes.c_void_p),
+        ("lpszContext", wintypes.LPWSTR),
+        ("dwNumberOfProtocols", wintypes.DWORD),
+        ("lpafpProtocols", ctypes.c_void_p),
+        ("lpszQueryString", wintypes.LPWSTR),
+        ("dwNumberOfCsAddrs", wintypes.DWORD),
+        ("lpcsaBuffer", ctypes.POINTER(_CSADDR_INFO)),
+        ("dwOutputFlags", wintypes.DWORD),
+        ("lpBlob", ctypes.c_void_p),
+    ]
+
+
+class WindowsBtSdp:
+    """Registers the SPP UUID in Windows SDP so Android can connect over RFCOMM."""
+
+    def __init__(self, bt_addr_str: str, channel: int) -> None:
+        self._registered = False
+        self._guid = _GUID(
+            0x00001101,
+            0x0000,
+            0x1000,
+            (ctypes.c_ubyte * 8)(0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB),
+        )
+        self._sa = _SOCKADDR_BTH(
+            addressFamily=32,  # AF_BTH
+            btAddr=int(bt_addr_str.replace(":", ""), 16),
+            serviceClassId=self._guid,
+            port=channel,
+        )
+        self._cs = _CSADDR_INFO()
+        self._cs.LocalAddr.lpSockaddr = ctypes.cast(ctypes.byref(self._sa), ctypes.c_void_p)
+        self._cs.LocalAddr.iSockaddrLength = ctypes.sizeof(self._sa)
+        self._cs.iSocketType = socket.SOCK_STREAM
+        self._cs.iProtocol = 3  # BTHPROTO_RFCOMM
+
+        self._qs = _WSAQUERYSETW()
+        self._qs.dwSize = ctypes.sizeof(_WSAQUERYSETW)
+        self._qs.lpszServiceInstanceName = "ENT Key Reader"
+        self._qs.lpServiceClassId = ctypes.pointer(self._guid)
+        self._qs.lpszComment = "NFC Card Reader SPP"
+        self._qs.dwNameSpace = 16  # NS_BTH
+        self._qs.dwNumberOfCsAddrs = 1
+        self._qs.lpcsaBuffer = ctypes.pointer(self._cs)
+
+        self._ws2 = ctypes.windll.ws2_32
+        self._ws2.WSASetServiceW.argtypes = [ctypes.POINTER(_WSAQUERYSETW), ctypes.c_int, wintypes.DWORD]
+        self._ws2.WSASetServiceW.restype = ctypes.c_int
+
+    def register(self) -> tuple[bool, int]:
+        if sys.platform != "win32":
+            return True, 0
+        rc = self._ws2.WSASetServiceW(ctypes.byref(self._qs), 0, 0)  # RNRSERVICE_REGISTER
+        if rc == 0:
+            self._registered = True
+            return True, 0
+        return False, int(self._ws2.WSAGetLastError())
+
+    def unregister(self) -> None:
+        if self._registered and sys.platform == "win32":
+            try:
+                self._ws2.WSASetServiceW(ctypes.byref(self._qs), 2, 0)  # RNRSERVICE_DELETE
+            except Exception:
+                pass
+            self._registered = False
+
+
+# ---------------------------------------------------------------------------
 # Core Receiver Service (HTTP + Bluetooth SPP + ADB watcher)
 # ---------------------------------------------------------------------------
 
@@ -273,6 +386,7 @@ class CardReceiverCore:
         self._last_ts = 0.0
         self._httpd: ThreadingHTTPServer | None = None
         self._bt_sock: socket.socket | None = None
+        self._bt_sdp: WindowsBtSdp | None = None
 
     def process_raw_uid(self, raw_hex: str, source: str, techs: list[str] | None = None) -> dict:
         uid = normalize_uid_hex(raw_hex)
@@ -332,6 +446,9 @@ class CardReceiverCore:
                 self._httpd.server_close()
             except Exception:
                 pass
+        if self._bt_sdp is not None:
+            self._bt_sdp.unregister()
+            self._bt_sdp = None
         if self._bt_sock is not None:
             try:
                 self._bt_sock.close()
@@ -405,16 +522,39 @@ class CardReceiverCore:
         if not hasattr(socket, "AF_BLUETOOTH") or not hasattr(socket, "BTPROTO_RFCOMM"):
             self.on_status("bt", "не поддерживается в этой сборке Python")
             return
-        try:
-            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-            sock.bind((socket.BDADDR_ANY, 0))
-            sock.listen(1)
-            self._bt_sock = sock
-            addr, channel = sock.getsockname()
-            self.on_status("bt", f"слушает RFCOMM канал {channel} ({addr})")
-        except OSError as exc:
-            self.on_status("bt", f"BT-адаптер недоступен: {exc}")
+        sock = None
+        last_err = None
+        for ch in range(4, 31):
+            candidate = None
+            try:
+                candidate = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+                candidate.bind((socket.BDADDR_ANY, ch))
+                candidate.listen(1)
+                sock = candidate
+                break
+            except OSError as exc:
+                last_err = exc
+                if candidate is not None:
+                    try:
+                        candidate.close()
+                    except OSError:
+                        pass
+        if sock is None:
+            self.on_status("bt", f"BT-адаптер недоступен: {last_err}")
             return
+
+        self._bt_sock = sock
+        addr, channel = sock.getsockname()
+        if sys.platform == "win32":
+            sdp = WindowsBtSdp(addr, channel)
+            ok, wsa_err = sdp.register()
+            if ok:
+                self._bt_sdp = sdp
+                self.on_status("bt", f"слушает RFCOMM канал {channel} ({addr}, SDP OK)")
+            else:
+                self.on_status("bt", f"слушает RFCOMM канал {channel} (SDP err={wsa_err})")
+        else:
+            self.on_status("bt", f"слушает RFCOMM канал {channel} ({addr})")
 
         while not self._stop.is_set():
             try:
