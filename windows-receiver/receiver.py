@@ -184,18 +184,37 @@ def get_lan_ips() -> list[str]:
 
 
 def get_primary_lan_ip() -> tuple[str, list[str]]:
-    """Returns (primary_ip, other_ips) so the UI highlights the exact IP to enter."""
-    primary = ""
+    """Returns (primary_ip, other_ips), preferring real home/office LAN IPs over VPN/virtual adapters."""
+    all_ips = get_lan_ips()
+    default_ip = ""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
-            primary = s.getsockname()[0]
+            default_ip = s.getsockname()[0]
     except OSError:
         pass
-    all_ips = get_lan_ips()
-    if not primary and all_ips:
-        primary = all_ips[0]
-    others = [ip for ip in all_ips if ip != primary]
+
+    def score(ip: str) -> tuple[int, int]:
+        # Higher priority (lower score) for real LAN Wi-Fi/Ethernet addresses
+        is_virtual_gw = 1 if ip.endswith(".1") else 0
+        if ip.startswith("192.168."):
+            return (0, is_virtual_gw)
+        if ip.startswith("10."):
+            return (1, is_virtual_gw)
+        if ip.startswith("172.") and ip != default_ip:
+            return (3, is_virtual_gw)
+        if ip == default_ip and not ip.startswith("100."):
+            return (2, is_virtual_gw)
+        if ip.startswith("100."):  # Tailscale / CGNAT
+            return (4, is_virtual_gw)
+        return (5, is_virtual_gw)
+
+    if not all_ips:
+        return default_ip, []
+
+    ranked = sorted(all_ips, key=score)
+    primary = ranked[0]
+    others = [ip for ip in ranked[1:]]
     return primary, others
 
 
