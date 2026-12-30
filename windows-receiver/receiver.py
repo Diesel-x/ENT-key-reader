@@ -27,7 +27,8 @@ from tkinter import ttk
 
 from formatter import BYTE_ORDERS, FORMATS, SUFFIXES, format_uid, normalize_uid_hex
 
-CONFIG_PATH = Path(__file__).with_name("config.json")
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
 SPP_UUID = "00001101-0000-1000-8000-00805F9B34FB"
 
 DEFAULT_CONFIG = {
