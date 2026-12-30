@@ -13,6 +13,7 @@ from ctypes import wintypes
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -182,10 +183,27 @@ def get_lan_ips() -> list[str]:
     return sorted(ips)
 
 
-def setup_adb_reverse(port: int) -> tuple[bool, str]:
+def find_adb() -> str | None:
     adb = shutil.which("adb")
+    if adb:
+        return adb
+    candidates = [
+        Path.home() / "AppData" / "Local" / "Android" / "Sdk" / "platform-tools" / "adb.exe",
+    ]
+    for env_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_var)
+        if val:
+            candidates.append(Path(val) / "platform-tools" / "adb.exe")
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return None
+
+
+def setup_adb_reverse(port: int) -> tuple[bool, str]:
+    adb = find_adb()
     if not adb:
-        return False, "adb не найден в PATH"
+        return False, "adb не найден (установите platform-tools или добавьте в PATH)"
     try:
         res = subprocess.run(
             [adb, "reverse", f"tcp:{port}", f"tcp:{port}"],

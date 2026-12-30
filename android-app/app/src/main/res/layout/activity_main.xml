@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootScroll"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_surface"
-    android:fillViewport="true">
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:fitsSystemWindows="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -13,7 +16,7 @@
         android:padding="16dp">
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="@string/app_name"
             android:textColor="@color/text_primary"
@@ -21,7 +24,7 @@
             android:textStyle="bold" />
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:layout_marginBottom="12dp"
@@ -60,6 +63,7 @@
                     android:fontFamily="monospace"
                     android:text="—"
                     android:textColor="@color/primary"
+                    android:textIsSelectable="true"
                     android:textSize="26sp"
                     android:textStyle="bold" />
 
@@ -90,7 +94,7 @@
                 android:padding="16dp">
 
                 <TextView
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="Канал связи с ПК"
                     android:textColor="@color/text_primary"
@@ -101,29 +105,32 @@
                     android:id="@+id/rgTransport"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
+                    android:layout_marginTop="6dp"
+                    android:orientation="vertical">
 
                     <RadioButton
                         android:id="@+id/rbWifi"
-                        android:layout_width="0dp"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Wi-Fi" />
+                        android:minHeight="44dp"
+                        android:text="Wi-Fi (локальная сеть)"
+                        android:textColor="@color/text_primary" />
 
                     <RadioButton
                         android:id="@+id/rbUsb"
-                        android:layout_width="0dp"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="USB" />
+                        android:minHeight="44dp"
+                        android:text="USB (кабель к ПК, ADB)"
+                        android:textColor="@color/text_primary" />
 
                     <RadioButton
                         android:id="@+id/rbBluetooth"
-                        android:layout_width="0dp"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Bluetooth" />
+                        android:minHeight="44dp"
+                        android:text="Bluetooth (SPP)"
+                        android:textColor="@color/text_primary" />
                 </RadioGroup>
 
                 <!-- Wi-Fi -->
@@ -146,9 +153,10 @@
                             android:id="@+id/etHost"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:inputType="text"
+                            android:inputType="textUri"
                             android:singleLine="true"
-                            android:text="192.168.1.10" />
+                            android:text="192.168.1.10"
+                            android:textColor="@color/text_primary" />
                     </com.google.android.material.textfield.TextInputLayout>
 
                     <com.google.android.material.textfield.TextInputLayout
@@ -164,7 +172,8 @@
                             android:layout_height="wrap_content"
                             android:inputType="number"
                             android:singleLine="true"
-                            android:text="8765" />
+                            android:text="8765"
+                            android:textColor="@color/text_primary" />
                     </com.google.android.material.textfield.TextInputLayout>
                 </LinearLayout>
 
@@ -174,7 +183,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="USB через кабель (ADB reverse на 127.0.0.1:8765). Включите отладку по USB."
+                    android:lineSpacingExtra="2dp"
+                    android:text="Подключите телефон к ПК обычным USB-кабелем (не OTG) и включите «Отладку по USB». На ПК должен быть запущен receiver.py."
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp"
                     android:visibility="gone" />
@@ -199,8 +209,9 @@
                     <Spinner
                         android:id="@+id/spBtDevices"
                         android:layout_width="match_parent"
-                        android:layout_height="44dp"
-                        android:layout_marginTop="4dp" />
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:minHeight="48dp" />
 
                     <TextView
                         android:layout_width="match_parent"
@@ -224,14 +235,18 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="8dp"
                         android:layout_weight="1"
-                        android:text="@string/ping_pc" />
+                        android:minHeight="48dp"
+                        android:text="Проверить"
+                        android:textAllCaps="false" />
 
                     <Button
                         android:id="@+id/btnSendTest"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="@string/send_test" />
+                        android:minHeight="48dp"
+                        android:text="Тест скана"
+                        android:textAllCaps="false" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -241,7 +256,9 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:checked="true"
-            android:text="Вибрация и сигнал при чтении карты" />
+            android:minHeight="48dp"
+            android:text="Вибрация и сигнал при чтении карты"
+            android:textColor="@color/text_primary" />
 
     </LinearLayout>
 </ScrollView>
