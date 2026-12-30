@@ -246,6 +246,7 @@ def setup_adb_reverse(port: int) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         if res.returncode == 0:
             return True, f"активен (tcp:{port})"
