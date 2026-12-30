@@ -1,80 +1,64 @@
 # ENT Key Reader
 
-Решение, которое превращает Android-смартфон с NFC в **тонкий считыватель-мост** для **«ЭНТ Контроль доступа»** (СКУД «ЭРА»).
+Превращает Android-смартфон с NFC в **тонкий считыватель карт** для **«ЭНТ Контроль доступа»** (СКУД «ЭРА»).
 
-**Архитектура:**
-- **Телефон** — только читает сырой UID NFC-карты и отправляет его на ПК по **Wi-Fi**, **USB** или **Bluetooth SPP**. Никаких настроек форматов на телефоне нет.
-- **ПК (Windows)** — вся логика и интерфейс в одной программе ([windows-receiver/receiver.py](windows-receiver/receiver.py)):
-  - Форматирование (`DEC`, `DEC-10`, `HEX`, `HEX с двоеточиями`, `Wiegand-26`, `Wiegand-34`)
-  - Порядок байт (`Big-Endian` / `Little-Endian`)
-  - Суффикс (`Enter` / `Tab` / без суффикса)
-  - Автоввод в активное окно (Win32 `SendInput` `KEYEVENTF_UNICODE`, работает при любой раскладке RU/EN)
-  - Копирование в буфер обмена
-  - Подавление повторных сканов, журнал последних 50 сканирований, сохранение настроек в `config.json`
-  - Автоподключение `adb reverse` для USB-режима и Bluetooth RFCOMM-сервер
+![ENT Key Reader — окно на ПК](docs/screenshots/pc-receiver.png)
+
+## Скачать
+
+Готовые сборки публикуются в разделе **[Releases](https://github.com/Diesel-x/ENT-key-reader/releases/latest)**:
+- **`ENT-Key-Reader.exe`** — программа для Windows (установка Python не нужна)
+- **`ent-key-reader-debug.apk`** — приложение для Android (Android 9+, требуется NFC)
 
 > **Важно:** встроенный NFC смартфона читает карты **13.56 МГц** (Mifare Classic/Ultralight/DESFire, ISO 14443). Карты **EM-Marine (125 кГц)** обычным телефоном не читаются.
 
 ---
 
-## Структура проекта
+## Как это работает
 
-- `android-app/` — минимальное Android-приложение (Kotlin, `minSdk 28`):
-  - `MainActivity.kt` — NFC reader mode + выбор канала (`Wi-Fi` / `USB` / `Bluetooth`)
-  - `NetworkSender.kt` — `POST /raw` и `GET /ping` (Wi-Fi и USB через `127.0.0.1`)
-  - `BluetoothSppSender.kt` — отправка сырого JSON через Bluetooth SPP (RFCOMM)
-  - `TransportSettings.kt` — сохранение выбранного канала и IP/порта
-- `windows-receiver/` — Windows-приложение (чистый Python 3, **без сторонних зависимостей**):
-  - `receiver.py` — GUI (`tkinter`) + HTTP-сервер + Bluetooth RFCOMM-сервер + `adb reverse` + Win32 `SendInput`
-  - `formatter.py` — вся логика форматирования UID
-  - `run.bat` — запуск программы
-
----
-
-## 1. Запуск на ПК
-
-Запустите `windows-receiver\run.bat` или из терминала:
-```powershell
-python "windows-receiver\receiver.py"
-```
-Дополнительные флаги (при необходимости):
-- `--headless` — запуск без окна GUI (в консоли)
-- `--no-type` — тестовый режим без ввода в активное окно
-- `--no-adb` — не запускать `adb reverse`
-- `--no-bt` — не запускать Bluetooth RFCOMM-сервер
-- `--port 8765` — указать другой порт
+- **Телефон** — только читает сырой UID карты и отправляет его на ПК по **Wi-Fi**, **USB** или **Bluetooth SPP**.
+- **ПК (`ENT-Key-Reader.exe`)** — вся логика:
+  - выбор формата (`DEC`, `DEC-10`, `HEX`, `HEX_COLON`, `W26_PAIR`, `W26_DEC`, `W34_PAIR`)
+  - порядок байт (`BIG_ENDIAN` / `LITTLE_ENDIAN`)
+  - суффикс (`enter` / `tab` / `none`)
+  - автоввод в активное окно (не зависит от раскладки RU/EN)
+  - копирование в буфер обмена и журнал сканов
+  - автосохранение настроек в `config.json` рядом с `.exe`
 
 ---
 
-## 2. Настройка каналов связи
+## Быстрый старт
 
-### Wi-Fi
-1. Подключите телефон и ПК к одной сети.
-2. Посмотрите IP-адрес ПК в верхней строке окна `ENT Key Reader`.
-3. В приложении на телефоне выберите **Wi-Fi**, введите IP и порт (`8765`), нажмите **«Проверить связь»**.
+### 1. Wi-Fi (самый простой способ)
+1. Подключите телефон и ПК к одной локальной сети.
+2. Запустите **`ENT-Key-Reader.exe`** — в верхней части окна крупно отображается **IP** и **Порт** (`8765`).
+3. На телефоне выберите **Wi-Fi (локальная сеть)**, введите этот IP и порт, нажмите **«Проверить»**.
+4. Поставьте курсор в поле ввода ключа в **«ЭНТ Контроль доступа — Клиент»** и приложите карту.
 
-### USB (через кабель)
-1. Включите **Отладку по USB** на телефоне.
-2. Установите [Android Platform Tools (`adb`)](https://developer.android.com/tools/releases/platform-tools) и добавьте в `PATH`.
-3. Подключите телефон кабелем — программа на ПК сама настроит `adb reverse tcp:8765 tcp:8765`.
-4. На телефоне выберите **USB** и нажмите **«Проверить связь»**.
+### 2. USB (кабель к ПК, без Wi-Fi)
+1. На телефоне включите **Отладку по USB** (Для разработчиков).
+2. Подключите телефон к ПК **обычным USB-кабелем** (не OTG) и подтвердите отладку.
+3. Запустите **`ENT-Key-Reader.exe`** — программа сама найдёт `adb` и поднимет туннель (`● USB: готов`).
+4. На телефоне выберите **USB (кабель к ПК, ADB)** и нажмите **«Проверить»**.
 
-### Bluetooth (SPP / RFCOMM)
-1. Спарьте телефон с Windows ПК в стандартных настройках Bluetooth.
-2. Программа на ПК автоматически слушает RFCOMM-канал.
-3. На телефоне выберите **Bluetooth**, выберите спаренный ПК в списке и поднесите карту.
-
-> Примечание: на Windows Bluetooth-стек иногда требует зарегистрировать SPP-службу (или использовать Wi-Fi/USB, если на конкретном адаптере RFCOMM-сокет не принимает входящие соединения без SDP-записи). Если столкнётесь с этим — напишите, добавим регистрацию SDP через Win32 API.
+### 3. Bluetooth (SPP)
+1. Спарьте телефон с Windows ПК в настройках Bluetooth.
+2. На телефоне выберите **Bluetooth (SPP)**, выберите свой ПК в списке и поднесите карту.
 
 ---
 
-## 3. Сборка Android-приложения
+## Структура репозитория
 
-На этом ПК не установлены JDK/Android SDK, поэтому есть два варианта:
+- `android-app/` — Android-приложение (Kotlin, `minSdk 28`)
+- `windows-receiver/` — исходники Windows-приёмника (чистый Python 3, без сторонних зависимостей)
+- `docs/screenshots/` — скриншоты интерфейса
+- `.github/workflows/build-apk.yml` — сборка APK в GitHub Actions
 
-1. **GitHub Actions (без установки SDK на ПК):**
-   - Залейте проект в свой репозиторий на GitHub (ветка `main` или `master`).
-   - Откройте вкладку **Actions** → **Build Android APK** (запустится автоматически или вручную кнопкой **Run workflow**).
-   - Скачайте артефакт **`ent-key-reader-debug-apk`**, распакуйте и установите `app-debug.apk` на телефон.
-2. **Android Studio:**
-   - Откройте папку `android-app/` в **Android Studio** и соберите/установите APK на телефон.
+## Сборка из исходников
+
+- **Windows EXE:**
+  ```powershell
+  python -m pip install pyinstaller
+  python -m PyInstaller --onefile --windowed --name ENT-Key-Reader --paths windows-receiver windows-receiver\receiver.py
+  ```
+- **Android APK:** откройте папку `android-app/` в Android Studio или соберите через Gradle (`gradle assembleDebug`).

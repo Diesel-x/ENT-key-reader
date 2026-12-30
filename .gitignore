@@ -11,6 +11,11 @@ __pycache__/
 *.pyc
 windows-receiver/config.json
 
+# Local build artifacts / releases (uploaded to GitHub Releases instead)
+releases/
+windows-receiver/_build/
+*.spec
+
 # OS
 .DS_Store
 Thumbs.db
