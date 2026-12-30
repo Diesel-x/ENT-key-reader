@@ -183,6 +183,22 @@ def get_lan_ips() -> list[str]:
     return sorted(ips)
 
 
+def get_primary_lan_ip() -> tuple[str, list[str]]:
+    """Returns (primary_ip, other_ips) so the UI highlights the exact IP to enter."""
+    primary = ""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            primary = s.getsockname()[0]
+    except OSError:
+        pass
+    all_ips = get_lan_ips()
+    if not primary and all_ips:
+        primary = all_ips[0]
+    others = [ip for ip in all_ips if ip != primary]
+    return primary, others
+
+
 def find_adb() -> str | None:
     adb = shutil.which("adb")
     if adb:
@@ -429,10 +445,11 @@ class EntReceiverApp:
         self.cfg = cfg
         self.events_q: queue.Queue = queue.Queue()
         self.last_raw_uid = ""
+        self.primary_ip, self.other_ips = get_primary_lan_ip()
 
-        self.root.title("ENT Key Reader — ПК-приёмник и настройки")
-        self.root.geometry("760x580")
-        self.root.minsize(680, 500)
+        self.root.title("ENT Key Reader")
+        self.root.geometry("680x540")
+        self.root.minsize(600, 460)
 
         self.core = CardReceiverCore(
             cfg=self.cfg,
@@ -447,34 +464,61 @@ class EntReceiverApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self) -> None:
-        pad = {"padx": 10, "pady": 6}
+        pad = {"padx": 12, "pady": 6}
 
-        # Status bar frame
-        st_frame = ttk.LabelFrame(self.root, text="Статус подключений (телефон работает как тонкий NFC-мост)")
-        st_frame.pack(fill="x", **pad)
+        # Top connection hero: exact IP + Port to enter in phone app
+        conn_frame = ttk.LabelFrame(self.root, text="Введите в приложении на телефоне")
+        conn_frame.pack(fill="x", padx=12, pady=(10, 6))
 
-        ips = ", ".join(get_lan_ips()) or "не определён"
-        ttk.Label(st_frame, text=f"IP ПК для Wi-Fi: {ips}  |  Порт: {self.cfg['port']}").grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=2
-        )
-        self.lbl_http = ttk.Label(st_frame, text="Wi-Fi / HTTP: запуск...")
-        self.lbl_http.grid(row=1, column=0, sticky="w", padx=8, pady=2)
-        self.lbl_usb = ttk.Label(st_frame, text="USB (ADB): ожидание...")
-        self.lbl_usb.grid(row=1, column=1, sticky="w", padx=8, pady=2)
-        self.lbl_bt = ttk.Label(st_frame, text="Bluetooth SPP: запуск...")
-        self.lbl_bt.grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+        ip_row = ttk.Frame(conn_frame)
+        ip_row.pack(fill="x", padx=10, pady=(6, 4))
+
+        ip_text = self.primary_ip or "не найден"
+        ttk.Label(ip_row, text="IP:", font=("Segoe UI", 10)).pack(side="left", padx=(0, 6))
+        ttk.Label(
+            ip_row,
+            text=ip_text,
+            font=("Consolas", 18, "bold"),
+            foreground="#1565C0",
+        ).pack(side="left", padx=(0, 10))
+        ttk.Button(ip_row, text="Копировать IP", command=self._copy_ip).pack(side="left", padx=(0, 18))
+
+        ttk.Label(ip_row, text="Порт:", font=("Segoe UI", 10)).pack(side="left", padx=(0, 6))
+        ttk.Label(
+            ip_row,
+            text=str(self.cfg["port"]),
+            font=("Consolas", 16, "bold"),
+        ).pack(side="left")
+
+        if self.other_ips:
+            ttk.Label(
+                conn_frame,
+                text=f"Другие IP: {', '.join(self.other_ips)}",
+                font=("Segoe UI", 8),
+                foreground="#6B7280",
+            ).pack(anchor="w", padx=10, pady=(0, 4))
+
+        # Compact status strip
+        st_row = ttk.Frame(conn_frame)
+        st_row.pack(fill="x", padx=10, pady=(2, 8))
+        self.lbl_http = ttk.Label(st_row, text="Wi-Fi: ...", foreground="#6B7280")
+        self.lbl_http.pack(side="left", padx=(0, 16))
+        self.lbl_usb = ttk.Label(st_row, text="USB: ...", foreground="#6B7280")
+        self.lbl_usb.pack(side="left", padx=(0, 16))
+        self.lbl_bt = ttk.Label(st_row, text="BT: ...", foreground="#6B7280")
+        self.lbl_bt.pack(side="left")
 
         # Last card preview
-        prev_frame = ttk.LabelFrame(self.root, text="Последняя считанная карта")
+        prev_frame = ttk.LabelFrame(self.root, text="Последняя карта")
         prev_frame.pack(fill="x", **pad)
 
         self.lbl_formatted = ttk.Label(prev_frame, text="—", font=("Consolas", 22, "bold"), foreground="#1565C0")
         self.lbl_formatted.pack(anchor="w", padx=10, pady=(6, 0))
-        self.lbl_raw = ttk.Label(prev_frame, text="RAW UID: —  |  Источник: —", font=("Consolas", 10))
+        self.lbl_raw = ttk.Label(prev_frame, text="RAW: —", font=("Consolas", 9), foreground="#6B7280")
         self.lbl_raw.pack(anchor="w", padx=10, pady=(0, 6))
 
-        # Formatting settings (ALL on PC)
-        cfg_frame = ttk.LabelFrame(self.root, text="Настройки обработки для «ЭНТ Контроль доступа»")
+        # Formatting settings
+        cfg_frame = ttk.LabelFrame(self.root, text="Формат")
         cfg_frame.pack(fill="x", **pad)
 
         self.var_format = tk.StringVar(value=self.cfg["format"])
@@ -483,55 +527,55 @@ class EntReceiverApp:
         self.var_auto_type = tk.BooleanVar(value=bool(self.cfg["auto_type"]))
         self.var_clipboard = tk.BooleanVar(value=bool(self.cfg["copy_clipboard"]))
 
-        ttk.Label(cfg_frame, text="Формат:").grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        self.cb_format = ttk.Combobox(cfg_frame, values=[k for k, _ in FORMATS], state="readonly", width=18)
+        ttk.Label(cfg_frame, text="Вид:").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        self.cb_format = ttk.Combobox(cfg_frame, values=[k for k, _ in FORMATS], state="readonly", width=15)
         self.cb_format.set(self.cfg["format"])
-        self.cb_format.grid(row=0, column=1, sticky="w", padx=4, pady=4)
+        self.cb_format.grid(row=0, column=1, sticky="w", padx=4, pady=6)
         self.cb_format.bind("<<ComboboxSelected>>", self._on_settings_change)
 
-        ttk.Label(cfg_frame, text="Порядок байт:").grid(row=0, column=2, sticky="w", padx=12, pady=4)
-        self.cb_order = ttk.Combobox(cfg_frame, values=[k for k, _ in BYTE_ORDERS], state="readonly", width=16)
+        ttk.Label(cfg_frame, text="Байты:").grid(row=0, column=2, sticky="w", padx=12, pady=6)
+        self.cb_order = ttk.Combobox(cfg_frame, values=[k for k, _ in BYTE_ORDERS], state="readonly", width=15)
         self.cb_order.set(self.cfg["byte_order"])
-        self.cb_order.grid(row=0, column=3, sticky="w", padx=4, pady=4)
+        self.cb_order.grid(row=0, column=3, sticky="w", padx=4, pady=6)
         self.cb_order.bind("<<ComboboxSelected>>", self._on_settings_change)
 
-        ttk.Label(cfg_frame, text="Суффикс:").grid(row=0, column=4, sticky="w", padx=12, pady=4)
-        self.cb_suffix = ttk.Combobox(cfg_frame, values=[k for k, _ in SUFFIXES], state="readonly", width=10)
+        ttk.Label(cfg_frame, text="Суффикс:").grid(row=0, column=4, sticky="w", padx=12, pady=6)
+        self.cb_suffix = ttk.Combobox(cfg_frame, values=[k for k, _ in SUFFIXES], state="readonly", width=8)
         self.cb_suffix.set(self.cfg["suffix"])
-        self.cb_suffix.grid(row=0, column=5, sticky="w", padx=4, pady=4)
+        self.cb_suffix.grid(row=0, column=5, sticky="w", padx=4, pady=6)
         self.cb_suffix.bind("<<ComboboxSelected>>", self._on_settings_change)
 
         chk_row = ttk.Frame(cfg_frame)
-        chk_row.grid(row=1, column=0, columnspan=6, sticky="w", padx=8, pady=4)
+        chk_row.grid(row=1, column=0, columnspan=6, sticky="w", padx=8, pady=2)
         ttk.Checkbutton(
-            chk_row, text="Автоматически вводить в активное окно", variable=self.var_auto_type, command=self._on_settings_change
+            chk_row, text="Вводить в активное окно", variable=self.var_auto_type, command=self._on_settings_change
         ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
-            chk_row, text="Копировать в буфер обмена", variable=self.var_clipboard, command=self._on_settings_change
+            chk_row, text="В буфер обмена", variable=self.var_clipboard, command=self._on_settings_change
         ).pack(side="left")
 
         btn_row = ttk.Frame(cfg_frame)
-        btn_row.grid(row=2, column=0, columnspan=6, sticky="w", padx=8, pady=(2, 8))
-        ttk.Button(btn_row, text="Тестовый скан (1A2B3C4D)", command=self._send_test).pack(side="left", padx=(0, 8))
-        ttk.Button(btn_row, text="Копировать последний", command=self._copy_last).pack(side="left", padx=(0, 8))
-        ttk.Button(btn_row, text="Очистить журнал", command=self._clear_log).pack(side="left")
+        btn_row.grid(row=2, column=0, columnspan=6, sticky="w", padx=8, pady=(4, 8))
+        ttk.Button(btn_row, text="Тест", command=self._send_test).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Копировать", command=self._copy_last).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Очистить", command=self._clear_log).pack(side="left")
 
         # Scan log table
-        log_frame = ttk.LabelFrame(self.root, text="Журнал сканирований")
-        log_frame.pack(fill="both", expand=True, **pad)
+        log_frame = ttk.LabelFrame(self.root, text="Журнал")
+        log_frame.pack(fill="both", expand=True, padx=12, pady=(6, 12))
 
         cols = ("time", "source", "raw", "formatted", "status")
-        self.tree = ttk.Treeview(log_frame, columns=cols, show="headings", height=10)
+        self.tree = ttk.Treeview(log_frame, columns=cols, show="headings", height=9)
         self.tree.heading("time", text="Время")
         self.tree.heading("source", text="Канал")
-        self.tree.heading("raw", text="RAW UID")
-        self.tree.heading("formatted", text="Результат для ЭНТ")
+        self.tree.heading("raw", text="RAW")
+        self.tree.heading("formatted", text="Результат")
         self.tree.heading("status", text="Статус")
-        self.tree.column("time", width=80, anchor="center")
-        self.tree.column("source", width=90, anchor="center")
-        self.tree.column("raw", width=160, anchor="w")
-        self.tree.column("formatted", width=200, anchor="w")
-        self.tree.column("status", width=140, anchor="w")
+        self.tree.column("time", width=75, anchor="center")
+        self.tree.column("source", width=80, anchor="center")
+        self.tree.column("raw", width=150, anchor="w")
+        self.tree.column("formatted", width=190, anchor="w")
+        self.tree.column("status", width=120, anchor="w")
         self.tree.pack(fill="both", expand=True, padx=6, pady=6)
 
     def _on_settings_change(self, _event=None) -> None:
@@ -548,6 +592,11 @@ class EntReceiverApp:
 
     def _send_test(self) -> None:
         self.core.process_raw_uid("1A2B3C4D", "test", ["Test"])
+
+    def _copy_ip(self) -> None:
+        if self.primary_ip:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.primary_ip)
 
     def _copy_last(self) -> None:
         val = self.lbl_formatted.cget("text")
@@ -566,11 +615,21 @@ class EntReceiverApp:
                 if kind == "status":
                     src, msg = payload
                     if src == "http":
-                        self.lbl_http.config(text=f"Wi-Fi / HTTP: {msg}")
+                        self.lbl_http.config(text="● Wi-Fi: готов", foreground="#2E7D32")
                     elif src == "usb":
-                        self.lbl_usb.config(text=f"USB (ADB): {msg}")
+                        ok = msg.startswith("активен")
+                        short = "готов" if ok else "нет кабеля"
+                        self.lbl_usb.config(
+                            text=f"● USB: {short}",
+                            foreground="#2E7D32" if ok else "#6B7280",
+                        )
                     elif src == "bt":
-                        self.lbl_bt.config(text=f"Bluetooth SPP: {msg}")
+                        ok = "слушает" in msg or "подключён" in msg
+                        short = "подключён" if "подключён" in msg else ("готов" if "слушает" in msg else "выкл")
+                        self.lbl_bt.config(
+                            text=f"● BT: {short}",
+                            foreground="#2E7D32" if ok else "#6B7280",
+                        )
                 elif kind == "scan":
                     self._handle_scan_event(payload)
         except queue.Empty:
@@ -580,14 +639,13 @@ class EntReceiverApp:
     def _handle_scan_event(self, ev: dict) -> None:
         self.last_raw_uid = ev["uid_hex"]
         self.lbl_formatted.config(text=ev["formatted"])
-        techs = ", ".join(ev["techs"]) if ev["techs"] else "—"
-        self.lbl_raw.config(text=f"RAW UID: {ev['uid_hex']}  |  Источник: {ev['source']}  |  Технология: {techs}")
+        self.lbl_raw.config(text=f"RAW: {ev['uid_hex']}  ·  {ev['source']}")
 
         if self.cfg.get("copy_clipboard", False):
             self.root.clipboard_clear()
             self.root.clipboard_append(ev["formatted"])
 
-        status = f"Ошибка: {ev['error']}" if ev["error"] else ("Введено" if ev["typed"] else "Только показ")
+        status = f"Ошибка" if ev["error"] else ("Введено" if ev["typed"] else "Показано")
         self.tree.insert("", 0, values=(ev["time"], ev["source"], ev["uid_hex"], ev["formatted"], status))
         children = self.tree.get_children()
         if len(children) > 50:
